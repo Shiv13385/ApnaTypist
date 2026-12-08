@@ -3,9 +3,14 @@ import sqlite3
 import os
 import secrets
 import resend
+import hashlib
+import re
+import time
 
 from dotenv import load_dotenv
 from werkzeug.utils import secure_filename
+from werkzeug.middleware.proxy_fix import ProxyFix
+from html import escape
 
 
 # =========================
@@ -20,6 +25,10 @@ load_dotenv()
 # =========================
 
 app = Flask(__name__)
+
+# Render runs Flask behind a reverse proxy. Trust one proxy's forwarded
+# client-IP/protocol headers so rate limiting can distinguish visitors.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
 app.secret_key = os.environ.get("FLASK_SECRET_KEY")
 
@@ -127,6 +136,16 @@ def init_db():
             email TEXT,
             phone TEXT,
             message TEXT
+        )
+    """)
+
+    # CONTACT FORM RATE LIMITS (anti-spam)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS contact_rate_limits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip_hash TEXT NOT NULL,
+            email_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL
         )
     """)
 
@@ -1499,92 +1518,63 @@ def contact():
 
     if request.method == "POST":
 
-        name = request.form.get(
-            "name",
-            ""
-        ).strip()
-
-
-        email = request.form.get(
-            "email",
-            ""
-        ).strip()
-
-
-        phone = request.form.get(
-            "phone",
-            ""
-        ).strip()
-
-
-        message = request.form.get(
-            "message",
-            ""
-        ).strip()
-
-
-        # =========================
-        # VALIDATION
-        # =========================
-
-        if (
-            not name
-            or not email
-            or not message
-        ):
-
+        # Honeypot: add a hidden input named "website" to contact.html.
+        # Human visitors leave it empty; many spambots fill it automatically.
+        honeypot = request.form.get("website", "").strip()
+        if honeypot:
+            print("CONTACT SPAM BLOCKED: honeypot triggered")
             flash(
-                "Please fill the required fields.",
+                "Your message could not be submitted. Please try again.",
                 "danger"
             )
+            return redirect(url_for("home") + "#contact-section")
 
-            return redirect(
-                url_for("home")
-                + "#contact-section"
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        phone = request.form.get("phone", "").strip()
+        message = request.form.get("message", "").strip()
+
+        email_pattern = r"^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$"
+        if (
+            not name
+            or len(name) > 100
+            or not re.match(email_pattern, email)
+            or len(email) > 254
+            or not message
+            or len(message) > 3000
+            or len(phone) > 25
+        ):
+            flash(
+                "Please enter valid details. Message must be under 3000 characters.",
+                "danger"
             )
+            return redirect(url_for("home") + "#contact-section")
 
-
-        # =========================
-        # SAVE CONTACT
-        # =========================
+        # Rate limit by IP and email. Blocked messages are neither saved nor emailed.
+        visitor_ip = request.remote_addr or "unknown"
+        if contact_rate_limited(visitor_ip, email):
+            print("CONTACT SPAM BLOCKED: rate limit reached")
+            flash(
+                "Too many messages have been submitted. Please wait 10 minutes before trying again.",
+                "warning"
+            )
+            return redirect(url_for("home") + "#contact-section")
 
         conn = get_db()
-
-
-        conn.execute(
-            """
-            INSERT INTO contacts
-            (
-                name,
-                email,
-                phone,
-                message
+        try:
+            conn.execute(
+                """
+                INSERT INTO contacts (name, email, phone, message)
+                VALUES (?, ?, ?, ?)
+                """,
+                (name, email, phone, message)
             )
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                name,
-                email,
-                phone,
-                message
-            ),
-        )
+            conn.commit()
+        finally:
+            conn.close()
 
-
-        conn.commit()
-
-        conn.close()
-
-
-        # ==================================================
-        # ADMIN EMAIL
-        # ==================================================
-
-        admin_email = os.environ.get(
-            "ADMIN_EMAIL"
-        )
-
-
+        # Only accepted messages trigger admin/customer emails.
+        admin_email = os.environ.get("ADMIN_EMAIL")
         admin_email_result = send_email(
             "New Apna Typist Contact Form Entry",
             f"""
@@ -1599,26 +1589,18 @@ Message:
 """,
             receiver=admin_email
         )
+        print("ADMIN CONTACT EMAIL RESULT:", admin_email_result)
 
-
-        print(
-            "ADMIN CONTACT EMAIL RESULT:",
-            admin_email_result
-        )
-
-
-       
-        # ==================================================
-        # CUSTOMER CONFIRMATION EMAIL
-        # ==================================================
+        safe_name = escape(name)
+        safe_message = escape(message).replace("\\n", "<br>")
 
         customer_email_result = send_email(
             "Apna Typist - Message Received",
             f"""
-            <h2>Thank You, {name}!</h2>
+            <h2>Thank You, {safe_name}!</h2>
             <p>We have received your message successfully.</p>
             <p><strong>Your Message:</strong></p>
-            <p>{message}</p>
+            <p>{safe_message}</p>
             <p>Our team will review your request and contact you soon.</p>
             <hr>
             <p>
@@ -1630,33 +1612,15 @@ Message:
             """,
             receiver=email
         )
-
-        print(
-            "CUSTOMER CONTACT EMAIL RESULT:",
-            customer_email_result
-        )
-
-     
-
-        # =========================
-        # SUCCESS MESSAGE
-        # =========================
+        print("CUSTOMER CONTACT EMAIL RESULT:", customer_email_result)
 
         flash(
             "Your message has been submitted successfully.",
             "success"
         )
+        return redirect(url_for("home") + "#contact-section")
 
-
-        return redirect(
-            url_for("home")
-            + "#contact-section"
-        )
-
-
-    return render_template(
-        "contact.html"
-    )
+    return render_template("contact.html")
 
 
 # =========================
