@@ -622,6 +622,16 @@ input[type="number"]::selection {
             }
         }
 
+        /* Honeypot field: hidden from people, but present for basic bot detection. */
+        .hp-field {
+            position: absolute !important;
+            left: -10000px !important;
+            top: auto !important;
+            width: 1px !important;
+            height: 1px !important;
+            overflow: hidden !important;
+        }
+
     </style>
 </head>
 
@@ -1221,6 +1231,16 @@ input[type="number"]::selection {
                             action="/contact"
                             method="POST">
 
+                            <!-- Anti-spam honeypot: real visitors should leave this empty. -->
+                            <div class="hp-field" aria-hidden="true">
+                                <label for="website">Leave this field empty</label>
+                                <input
+                                    type="text"
+                                    id="website"
+                                    name="website"
+                                    tabindex="-1"
+                                    autocomplete="off">
+                            </div>
 
                             <!-- FULL NAME -->
 
