@@ -1507,6 +1507,62 @@ Apna Typist
 
 
 # =========================
+# CONTACT FORM RATE LIMIT HELPER
+# =========================
+
+def contact_rate_limited(visitor_ip, email):
+    """
+    Allow at most 5 accepted contact messages per IP and 2 per email
+    in a rolling 10-minute window. Store hashes, not raw IP/email values.
+    Returns True when the request must be blocked.
+    """
+    now = int(time.time())
+    window_start = now - 600
+
+    ip_hash = hashlib.sha256(
+        (app.secret_key + "|" + (visitor_ip or "unknown")).encode("utf-8")
+    ).hexdigest()
+    email_hash = hashlib.sha256(
+        (app.secret_key + "|" + (email or "").strip().lower()).encode("utf-8")
+    ).hexdigest()
+
+    conn = get_db()
+    try:
+        # Remove expired entries to keep this table small.
+        conn.execute(
+            "DELETE FROM contact_rate_limits WHERE created_at < ?",
+            (window_start,)
+        )
+
+        ip_count = conn.execute(
+            """SELECT COUNT(*) FROM contact_rate_limits
+               WHERE ip_hash=? AND created_at >= ?""",
+            (ip_hash, window_start)
+        ).fetchone()[0]
+
+        email_count = conn.execute(
+            """SELECT COUNT(*) FROM contact_rate_limits
+               WHERE email_hash=? AND created_at >= ?""",
+            (email_hash, window_start)
+        ).fetchone()[0]
+
+        if ip_count >= 5 or email_count >= 2:
+            conn.commit()
+            return True
+
+        conn.execute(
+            """INSERT INTO contact_rate_limits
+               (ip_hash, email_hash, created_at)
+               VALUES (?, ?, ?)""",
+            (ip_hash, email_hash, now)
+        )
+        conn.commit()
+        return False
+    finally:
+        conn.close()
+
+
+# =========================
 # CONTACT FORM
 # =========================
 
@@ -1534,13 +1590,14 @@ def contact():
         phone = request.form.get("phone", "").strip()
         message = request.form.get("message", "").strip()
 
-        email_pattern = r"^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$"
+        email_pattern = r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$"
         if (
             not name
             or len(name) > 100
             or not re.match(email_pattern, email)
             or len(email) > 254
-            or not message
+            or not phone
+            or len(message) == 0
             or len(message) > 3000
             or len(phone) > 25
         ):
